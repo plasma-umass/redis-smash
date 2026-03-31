@@ -107,6 +107,13 @@ struct redisObject {
     unsigned lru:LRU_BITS; /* LRU time (relative to global lru_clock) or
                             * LFU data (least significant 8 bits frequency
                             * and most significant 16 bits access time). */
+    uint32_t cached_length; /* Cached result of getObjectLength(). Write-through
+                             * updated on every call to getObjectLength() for kvobjs,
+                             * so DEL can read this without dereferencing into value
+                             * data pages (avoids SIGSEGV on compressed pages). */
+    uint32_t cached_alloc_size; /* Cached result of kvobjAllocSize(). Same write-through
+                                 * pattern as cached_length. Used by async delete path
+                                 * to preserve memory tracking without touching data. */
     void *ptr;
 };
 

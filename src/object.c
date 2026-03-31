@@ -90,6 +90,8 @@ kvobj *kvobjCreate(int type, const sds key, void *ptr, uint32_t keyMetaBits) {
     kv->lru = 0;
     kv->iskvobj = 1;
     kv->metabits = keyMetaBits;
+    kv->cached_length = 0;
+    kv->cached_alloc_size = 0;
 
     /* The memory after the struct where we embedded data. */
     char *data = (void *)(kv + 1);
@@ -113,6 +115,8 @@ robj *createObject(int type, void *ptr) {
     o->lru = 0;
     o->iskvobj = 0;
     o->metabits = 0;
+    o->cached_length = 0;
+    o->cached_alloc_size = 0;
     return o;
 }
 
@@ -922,15 +926,20 @@ robj *tryObjectEncoding(robj *o) {
 }
 
 size_t getObjectLength(robj *o) {
+    size_t len;
     switch(o->type) {
-        case OBJ_STRING: return stringObjectLen(o);
-        case OBJ_LIST: return listTypeLength(o);
-        case OBJ_SET: return setTypeSize(o);
-        case OBJ_ZSET: return zsetLength(o);
-        case OBJ_HASH: return hashTypeLength(o, 0);
-        case OBJ_STREAM: return streamLength(o);
-        default: return 0;
+        case OBJ_STRING: len = stringObjectLen(o); break;
+        case OBJ_LIST: len = listTypeLength(o); break;
+        case OBJ_SET: len = setTypeSize(o); break;
+        case OBJ_ZSET: len = zsetLength(o); break;
+        case OBJ_HASH: len = hashTypeLength(o, 0); break;
+        case OBJ_STREAM: len = streamLength(o); break;
+        default: len = 0; break;
     }
+    /* Write-through cache: every call updates cached_length for kvobjs,
+     * so dbGenericDelete() can read it without touching value data pages. */
+    if (o->iskvobj) o->cached_length = (uint32_t)len;
+    return len;
 }
 
 /* Get a decoded version of an encoded object (returned as a new object).
@@ -1256,6 +1265,9 @@ size_t kvobjAllocSize(kvobj *o) {
     } else if (o->type == OBJ_MODULE) {
         /* TODO: Provide moduleGetAllocSize() module API for O(1) allocation size retrieval */
     }
+    /* Write-through cache for kvobjs, so async delete path can use
+     * cached_alloc_size without dereferencing into value data pages. */
+    o->cached_alloc_size = (uint32_t)asize;
     return asize;
 }
 

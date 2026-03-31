@@ -29,8 +29,9 @@ static void populateDeltaHistograms(kvstore *kvs, asmTrimCtx *ctx) {
         kvobj *kv = dictGetKV(de);
         if ((!kv) || (kv->type >= OBJ_TYPE_BASIC_MAX)) continue;
 
-        /* Update keysizes_hist delta */
-        size_t len = getObjectLength(kv);
+        /* Use cached_length to avoid touching value data pages during async free.
+         * The cache is kept current by getObjectLength() write-through. */
+        size_t len = kv->cached_length;
         int sizeBin = (len == 0) ? 0 : log2ceil(len) + 1; /* Only strings can be empty */
         debugServerAssert(sizeBin < MAX_KEYSIZES_BINS);
         ctx->delta_keysizes_hist[kv->type][sizeBin]++;

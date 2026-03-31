@@ -1253,8 +1253,10 @@ void clientsCron(void) {
 
 /* This function handles 'background' operations we are required to do
  * incrementally in Redis databases, such as active key expiring, resizing,
- * rehashing. */
-void databasesCron(void) {
+ * rehashing. When is_idle is set, skip defrag and rehash/resize which
+ * traverse key data pages (prevents warming pages that memory compressors
+ * want to keep cold). */
+void databasesCron(int is_idle) {
     /* Expire keys by random sampling. Not required for slaves
      * as master will synthesize DELs for us. */
     if (server.active_expire_enabled) {
@@ -1265,47 +1267,51 @@ void databasesCron(void) {
         }
     }
 
-    /* Defrag keys gradually. */
-    activeDefragCycle();
+    /* Defrag and rehash/resize traverse key data pages. Skip in idle mode
+     * to allow memory compressors to keep those pages cold. */
+    if (!is_idle) {
+        /* Defrag keys gradually. */
+        activeDefragCycle();
 
-    /* Handle active-trim */
-    if (server.cluster_enabled)
-        asmActiveTrimCycle();
+        /* Handle active-trim */
+        if (server.cluster_enabled)
+            asmActiveTrimCycle();
 
-    /* Perform hash tables rehashing if needed, but only if there are no
-     * other processes saving the DB on disk. Otherwise rehashing is bad
-     * as will cause a lot of copy-on-write of memory pages. */
-    if (!hasActiveChildProcess()) {
-        /* We use global counters so if we stop the computation at a given
-         * DB we'll be able to start from the successive in the next
-         * cron loop iteration. */
-        static unsigned int resize_db = 0;
-        static unsigned int rehash_db = 0;
-        int dbs_per_call = CRON_DBS_PER_CALL;
-        int j;
+        /* Perform hash tables rehashing if needed, but only if there are no
+         * other processes saving the DB on disk. Otherwise rehashing is bad
+         * as will cause a lot of copy-on-write of memory pages. */
+        if (!hasActiveChildProcess()) {
+            /* We use global counters so if we stop the computation at a given
+             * DB we'll be able to start from the successive in the next
+             * cron loop iteration. */
+            static unsigned int resize_db = 0;
+            static unsigned int rehash_db = 0;
+            int dbs_per_call = CRON_DBS_PER_CALL;
+            int j;
 
-        /* Don't test more DBs than we have. */
-        if (dbs_per_call > server.dbnum) dbs_per_call = server.dbnum;
+            /* Don't test more DBs than we have. */
+            if (dbs_per_call > server.dbnum) dbs_per_call = server.dbnum;
 
-        for (j = 0; j < dbs_per_call; j++) {
-            redisDb *db = &server.db[resize_db % server.dbnum];
-            kvstoreTryResizeDicts(db->keys, CRON_DICTS_PER_DB);
-            kvstoreTryResizeDicts(db->expires, CRON_DICTS_PER_DB);
-            resize_db++;
-        }
-
-        /* Rehash */
-        if (server.activerehashing) {
-            uint64_t elapsed_us = 0;
             for (j = 0; j < dbs_per_call; j++) {
-                redisDb *db = &server.db[rehash_db % server.dbnum];
-                elapsed_us += kvstoreIncrementallyRehash(db->keys, INCREMENTAL_REHASHING_THRESHOLD_US - elapsed_us);
-                if (elapsed_us >= INCREMENTAL_REHASHING_THRESHOLD_US)
-                    break;
-                elapsed_us += kvstoreIncrementallyRehash(db->expires, INCREMENTAL_REHASHING_THRESHOLD_US - elapsed_us);
-                if (elapsed_us >= INCREMENTAL_REHASHING_THRESHOLD_US)
-                    break;
-                rehash_db++;
+                redisDb *db = &server.db[resize_db % server.dbnum];
+                kvstoreTryResizeDicts(db->keys, CRON_DICTS_PER_DB);
+                kvstoreTryResizeDicts(db->expires, CRON_DICTS_PER_DB);
+                resize_db++;
+            }
+
+            /* Rehash */
+            if (server.activerehashing) {
+                uint64_t elapsed_us = 0;
+                for (j = 0; j < dbs_per_call; j++) {
+                    redisDb *db = &server.db[rehash_db % server.dbnum];
+                    elapsed_us += kvstoreIncrementallyRehash(db->keys, INCREMENTAL_REHASHING_THRESHOLD_US - elapsed_us);
+                    if (elapsed_us >= INCREMENTAL_REHASHING_THRESHOLD_US)
+                        break;
+                    elapsed_us += kvstoreIncrementallyRehash(db->expires, INCREMENTAL_REHASHING_THRESHOLD_US - elapsed_us);
+                    if (elapsed_us >= INCREMENTAL_REHASHING_THRESHOLD_US)
+                        break;
+                    rehash_db++;
+                }
             }
         }
     }
@@ -1518,6 +1524,20 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     /* for debug purposes: skip actual cron work if pause_cron is on */
     if (server.pause_cron) return 1000/server.hz;
 
+    /* Idle mode: detect when no commands have been processed and skip
+     * non-essential operations that touch heap data pages. This allows
+     * memory compressors (e.g., Smash) to compress cold pages. */
+    int is_idle = 0;
+    if (server.idle_mode) {
+        if (server.stat_numcommands == server.last_idle_check_commands) {
+            server.idle_ticks++;
+        } else {
+            server.idle_ticks = 0;
+            server.last_idle_check_commands = server.stat_numcommands;
+        }
+        is_idle = (server.idle_ticks >= 3);
+    }
+
     monotime cron_start = getMonotonicUs();
 
     run_with_period(100) {
@@ -1561,6 +1581,7 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
      * LRU_CLOCK_RESOLUTION define. */
     server.lruclock = getLRUClock();
 
+    /* cronUpdateMemoryStats only reads allocator metadata, safe during idle. */
     cronUpdateMemoryStats();
 
     /* We received a SIGTERM or SIGINT, shutting down here in a safe way, as it is
@@ -1610,10 +1631,12 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     }
 
     /* We need to do a few operations on clients asynchronously. */
+    /* clientsCron must always run for client timeout enforcement. */
     clientsCron();
 
-    /* Handle background operations on Redis databases. */
-    databasesCron();
+    /* Handle background operations on Redis databases. Pass idle flag
+     * so databasesCron can skip data-page-touching ops (defrag, rehash). */
+    databasesCron(is_idle);
 
     /* Start a scheduled AOF rewrite if this was requested by the user while
      * a BGSAVE was in progress. */
@@ -2339,6 +2362,9 @@ void initServerConfig(void) {
         server.bindaddr[j] = zstrdup(default_bindaddr[j]);
     memset(server.listeners, 0x00, sizeof(server.listeners));
     server.active_expire_enabled = 1;
+    server.idle_mode = 0;
+    server.idle_ticks = 0;
+    server.last_idle_check_commands = 0;
     server.allow_access_expired = 0;
     server.allow_access_trimmed = 0;
     server.skip_checksum_validation = 0;

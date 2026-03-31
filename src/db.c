@@ -849,7 +849,9 @@ int dbGenericDelete(redisDb *db, robj *key, int async, int flags) {
     if (link) {
         kvobj *kv = dictGetKV(*link);
 
-        int64_t oldlen = (int64_t) getObjectLength(kv);
+        /* Use cached_length to avoid dereferencing into value data pages.
+         * This prevents SIGSEGV on memory-compressor (Smash) compressed pages. */
+        int64_t oldlen = (int64_t) kv->cached_length;
         int type = kv->type;
 
         /* If hash object with expiry on fields, remove it from HFE DS of DB */
@@ -881,8 +883,10 @@ int dbGenericDelete(redisDb *db, robj *key, int async, int flags) {
             kvstoreDictDelete(db->expires, slot, key->ptr);
 
         if (async) {
+            /* Use cached_alloc_size to avoid dereferencing into value data pages
+             * (prevents decompression with memory compressors like Smash). */
             if (server.memory_tracking_enabled)
-                updateSlotAllocSize(db, slot, kv, kvobjAllocSize(kv), -1);
+                updateSlotAllocSize(db, slot, kv, (size_t)kv->cached_alloc_size, -1);
             freeObjAsync(key, kv, db->id);
             /* Set the key to NULL in the main dictionary. */
             kvstoreDictSetAtLink(db->keys, slot, NULL, &link, 0);

@@ -2152,6 +2152,9 @@ struct redisServer {
     int maxidletime;                /* Client timeout in seconds */
     int tcpkeepalive;               /* Set SO_KEEPALIVE if non-zero. */
     int active_expire_enabled;      /* Can be disabled for testing purposes. */
+    int idle_mode;                  /* Skip non-essential data-page-touching ops when idle */
+    long long idle_ticks;           /* Consecutive cron ticks with no commands */
+    long long last_idle_check_commands; /* stat_numcommands snapshot for idle detection */
     int active_expire_effort;       /* From 1 (default) to 10, active effort. */
     int allow_access_expired;       /* If > 0, allow access to logically expired keys */
     int allow_access_trimmed;       /* If > 0, allow access to logically trimmed keys */
